@@ -1,0 +1,18 @@
+# 石头颗粒物合成数据集生成器 - 依赖列表
+# Rock Particle Synthetic Dataset Generator - Dependencies
+
+# Ollama API 通信 (用于Qwen质量验证)
+requests>=2.31.0
+
+# 数据处理 (用于掩码合并、数据分析)
+numpy>=1.24.0
+Pillow>=10.0.0
+
+# 可选: 数据可视化 (用于查看数据集统计)
+matplotlib>=3.7.0
+
+# 可选: COCO格式工具 (用于验证标注格式)
+pycocotools>=2.0.6
+
+# 注意: Blender Python API (bpy) 不需要pip安装
+# 它在 Blender 环境中自动可用
