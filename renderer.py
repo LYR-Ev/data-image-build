@@ -414,115 +414,136 @@ class Renderer:
 
     def _generate_segmentation_masks(self, camera, rocks_meta, image_id, img_w, img_h):
         """
-        为每个石头生成实例分割掩码
-        方法：使用Blender的ID Mask或物体遮罩渲染
+        生成单张实例分割掩码 (所有石块合并到一张图)
+        像素值 = 实例ID (0=背景, 1=第一个石块, 2=第二个石块, ...)
 
         Returns:
-            list: 掩码文件路径列表
+            list: 掩码信息列表 (每个石块一个dict, 共享同一mask_path, 区分instance_id)
         """
-        mask_paths = []
-
-        for idx, (obj, meta) in enumerate(rocks_meta):
+        # 过滤有效石块
+        valid_rocks = []
+        for obj, meta in rocks_meta:
             if obj.get("is_ground", False) or obj.get("is_debris", False):
                 continue
-            # 跳过非Mesh对象（如灯光、摄像机等）
             if not hasattr(obj, 'data') or not hasattr(obj.data, 'materials'):
-                logger.debug(f"跳过非Mesh对象: {obj.name} (类型: {type(obj).__name__})")
                 continue
+            valid_rocks.append((obj, meta))
 
-            try:
-                mask_path = self._render_single_mask(
-                    camera, obj, image_id, idx, img_w, img_h, meta
-                )
-                if mask_path:
-                    mask_paths.append({
-                        "object_name": obj.name,
-                        "mask_path": mask_path,
-                        "rock_type": meta["type"],
-                        "size_category": meta["size_category"]["name"],
-                    })
-            except Exception as e:
-                logger.warning(f"生成 {obj.name} 分割掩码失败: {e}")
+        if not valid_rocks:
+            return []
 
-        return mask_paths
+        # 渲染单张合并掩码
+        mask_path = self._render_combined_mask(valid_rocks, image_id, img_w, img_h)
+        if not mask_path:
+            return []
 
-    def _render_single_mask(self, camera, target_obj, image_id, index, img_w, img_h, meta):
+        # 返回每个石块的掩码信息 (共享同一mask_path, 用instance_id区分)
+        mask_infos = []
+        for idx, (obj, meta) in enumerate(valid_rocks):
+            mask_infos.append({
+                "object_name": obj.name,
+                "instance_id": idx + 1,
+                "mask_path": mask_path,
+                "rock_type": meta["type"],
+                "size_category": meta["size_category"]["name"],
+            })
+        return mask_infos
+
+    def _render_combined_mask(self, valid_rocks, image_id, img_w, img_h):
         """
-        渲染单个物体的分割掩码
-        通过隐藏其他物体、使用纯色材质渲染目标物体来实现
+        渲染单张合并掩码: 每个石块用唯一灰度值(实例ID/255)
+        一次渲染即可得到所有石块的实例分割图
         """
         scene = bpy.context.scene
 
         # 保存原始状态
         original_visibility = {}
         original_materials = {}
+        original_bg_color = None
 
         try:
-            # 记录并修改可见性
+            # 隐藏地面、干扰物、灯光等, 仅显示石块
+            valid_rock_names = {obj.name for obj, _ in valid_rocks}
             for obj in scene.objects:
                 original_visibility[obj.name] = obj.hide_viewport
-                # 只记录有materials属性的对象的原始材质
                 if hasattr(obj, 'data') and hasattr(obj.data, 'materials'):
                     original_materials[obj.name] = list(obj.data.materials) if obj.data.materials else []
                 else:
                     original_materials[obj.name] = []
+                obj.hide_viewport = obj.name not in valid_rock_names
 
-                if obj != target_obj:
-                    obj.hide_viewport = True
+            # 为每个石块分配唯一灰度值 (实例ID/255)
+            temp_mats = []
+            for idx, (obj, meta) in enumerate(valid_rocks):
+                instance_id = idx + 1
+                gray_value = instance_id / 255.0
+
+                mask_mat = bpy.data.materials.new(name=f"MASK_{obj.name}_{instance_id}")
+                mask_mat.use_nodes = True
+                nodes = mask_mat.node_tree.nodes
+                nodes.clear()
+
+                emission = nodes.new(type='ShaderNodeEmission')
+                emission.inputs['Color'].default_value = (gray_value, gray_value, gray_value, 1)
+                emission.inputs['Strength'].default_value = 1.0
+
+                output = nodes.new(type='ShaderNodeOutputMaterial')
+                mask_mat.node_tree.links.new(emission.outputs['Emission'], output.inputs['Surface'])
+
+                if obj.data.materials:
+                    obj.data.materials[0] = mask_mat
                 else:
-                    obj.hide_viewport = False
+                    obj.data.materials.append(mask_mat)
+                temp_mats.append(mask_mat)
 
-            # 为目标物体创建掩码材质（纯白色）
-            mask_mat = bpy.data.materials.new(name=f"MASK_{target_obj.name}")
-            mask_mat.use_nodes = True
-            nodes = mask_mat.node_tree.nodes
-            nodes.clear()
-
-            emission = nodes.new(type='ShaderNodeEmission')
-            emission.inputs['Color'].default_value = (1, 1, 1, 1)
-            emission.inputs['Strength'].default_value = 1.0
-
-            output = nodes.new(type='ShaderNodeOutputMaterial')
-            mask_mat.node_tree.links.new(emission.outputs['Emission'], output.inputs['Surface'])
-
-            if target_obj.data.materials:
-                target_obj.data.materials[0] = mask_mat
-            else:
-                target_obj.data.materials.append(mask_mat)
-
-            # 设置背景为黑色
+            # 设置背景为纯黑
             world = scene.world
             if world and world.use_nodes:
                 for node in world.node_tree.nodes:
                     if node.type == 'BACKGROUND':
+                        original_bg_color = node.inputs['Color'].default_value
                         node.inputs['Color'].default_value = (0, 0, 0, 1)
                         break
 
-            # 渲染掩码
-            mask_filename = f"{image_id}_mask_{index:03d}_{meta['type']}.png"
-            mask_filepath = os.path.join(self.masks_dir, mask_filename)
+            # 渲染单张掩码 (与图像同名)
+            mask_filepath = os.path.join(self.masks_dir, f"{image_id}.png")
             scene.render.filepath = mask_filepath
             bpy.ops.render.render(write_still=True)
 
             return mask_filepath
 
+        except Exception as e:
+            logger.warning(f"渲染合并掩码失败: {e}")
+            return None
+
         finally:
-            # 恢复原始状态
+            # 恢复可见性
             for obj in scene.objects:
                 if obj.name in original_visibility:
                     obj.hide_viewport = original_visibility[obj.name]
 
-                # 只恢复有materials属性的对象的材质
-                if (obj.name in original_materials and
-                    original_materials[obj.name] and
-                    hasattr(obj, 'data') and hasattr(obj.data, 'materials')):
-                    for i, mat in enumerate(original_materials[obj.name]):
-                        if i < len(obj.data.materials):
-                            obj.data.materials[i] = mat
+            # 恢复材质
+            for obj_name, mats in original_materials.items():
+                if mats and obj_name in bpy.data.objects:
+                    obj = bpy.data.objects[obj_name]
+                    if hasattr(obj, 'data') and hasattr(obj.data, 'materials'):
+                        for i, mat in enumerate(mats):
+                            if i < len(obj.data.materials):
+                                obj.data.materials[i] = mat
+
+            # 恢复背景颜色
+            if original_bg_color is not None and world and world.use_nodes:
+                for node in world.node_tree.nodes:
+                    if node.type == 'BACKGROUND':
+                        node.inputs['Color'].default_value = original_bg_color
+                        break
 
             # 清理临时材质
-            if 'mask_mat' in dir():
-                bpy.data.materials.remove(mask_mat)
+            for mat in temp_mats:
+                try:
+                    bpy.data.materials.remove(mat)
+                except Exception:
+                    pass
 
     def _compute_statistics(self, rocks_meta, annotations):
         """计算本次生成的统计信息"""
